@@ -1,8 +1,8 @@
-import { createFileRoute, Link, useNavigate, useSearch, redirect } from "@tanstack/react-router";
+import { createFileRoute, Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { useQuery, queryOptions } from "@tanstack/react-query";
 import { useEffect, useState, useRef, useCallback } from "react";
 import { useServerFn } from "@tanstack/react-start";
-import { Loader2, Sparkles } from "lucide-react";
+import { Loader2, Sparkles, ArrowRight } from "lucide-react";
 import { ArticleCardSkeletonGrid } from "@/components/ArticleCardSkeleton";
 import { toast } from "sonner";
 import { motion } from "framer-motion";
@@ -43,9 +43,6 @@ const cardVariants = {
 };
 
 export const Route = createFileRoute("/")({
-  beforeLoad: () => {
-    throw redirect({ to: "/briefing" });
-  },
   validateSearch: (s: Record<string, unknown>) => ({
     category: typeof s.category === "string" ? s.category : undefined,
     country: typeof s.country === "string" ? s.country : undefined,
@@ -73,7 +70,7 @@ export const Route = createFileRoute("/")({
       console.error("Homepage loader failed:", e);
     }
   },
-  component: () => null,
+  component: Home,
   errorComponent: ({ error }) => (
     <div className="container-edit py-20 text-center">
       <p className="dek">We couldn't load the front page. {error.message}</p>
@@ -267,6 +264,10 @@ function Home() {
         </Link>
       </div>
 
+      {articles.length > 0 && !active && (
+        <HeroSection lead={articles[0]} secondary={articles.slice(1, 3)} />
+      )}
+
       {articles.length > 0 && (
         <div className="grid gap-12 sm:grid-cols-2 lg:grid-cols-3">
           {articles.map((article, i) => (
@@ -319,5 +320,66 @@ function Home() {
       <ScrollToTop />
       <PageEndAd />
     </div>
+  );
+}
+
+function HeroSection({ lead, secondary }: { lead: ArticleSummary; secondary: ArticleSummary[] }) {
+  const leadImage = lead.cover_image_url;
+  return (
+    <section className="mb-12">
+      <motion.div
+        initial={{ opacity: 0, y: 16 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.5, ease: [0.2, 0.7, 0.2, 1] }}
+      >
+        <Link to="/article/$slug" params={{ slug: lead.slug }} className="group grid gap-6 lg:grid-cols-12 lg:gap-8 items-stretch">
+          <div className="lg:col-span-8 overflow-hidden border rule bg-muted/30">
+            {leadImage && (
+              <div className="aspect-[16/9] overflow-hidden">
+                <img
+                  src={leadImage}
+                  alt={lead.title}
+                  className="h-full w-full object-cover transition-transform duration-700 group-hover:scale-[1.02]"
+                  loading="eager"
+                />
+              </div>
+            )}
+            <div className="p-6 md:p-8">
+              <div className="kicker mb-3">{categoryLabel(lead.category)}</div>
+              <h2 className="font-serif text-3xl md:text-5xl leading-tight tracking-tight group-hover:underline decoration-1 underline-offset-4">
+                {lead.title}
+              </h2>
+              {lead.dek && <p className="dek mt-4 line-clamp-3">{lead.dek}</p>}
+            </div>
+          </div>
+
+          <div className="lg:col-span-4 flex flex-col gap-6">
+            {secondary.map((a) => {
+              const img = a.cover_image_url;
+              return (
+                <Link
+                  key={a.id}
+                  to="/article/$slug"
+                  params={{ slug: a.slug }}
+                  className="group flex gap-4 border rule p-4 hover:bg-muted/40 transition-colors"
+                >
+                  {img && (
+                    <div className="w-28 h-28 shrink-0 overflow-hidden">
+                      <img src={img} alt="" className="h-full w-full object-cover" loading="lazy" />
+                    </div>
+                  )}
+                  <div className="min-w-0">
+                    <div className="kicker mb-2">{categoryLabel(a.category)}</div>
+                    <h3 className="font-serif text-lg leading-snug group-hover:underline decoration-1 underline-offset-4">
+                      {a.title}
+                    </h3>
+                  </div>
+                </Link>
+              );
+            })}
+          </div>
+        </Link>
+      </motion.div>
+    </section>
   );
 }
