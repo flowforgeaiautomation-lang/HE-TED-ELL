@@ -3,6 +3,28 @@ import { GROQ_KEY, GEMINI_KEYS, OPENROUTER_KEYS, OPENAI_KEYS, HUGGINGFACE_KEY, t
 
 const providerErrors: string[] = [];
 
+// Key-level failure memory: keys that repeatedly fail with auth/credit/model errors are
+// skipped for the rest of the container lifetime so each article doesn't re-burn 40s on them.
+const failCounts = new Map<string, number>();
+const deadKeys = new Set<string>();
+const quotaHits = new Map<string, number>();
+const quotaLimited = new Set<string>();
+function noteKeyFailure(kind: string, id: string | number, status: number | string) {
+  const key = `${kind}:${id}`;
+  if (String(status) === "429") {
+    // 429 = key authenticates but quota is exhausted. After several hits in one run,
+    // stop retrying that key for the rest of the run — the quota will not recover mid-run.
+    const q = (quotaHits.get(key) || 0) + 1;
+    quotaHits.set(key, q);
+    if (q >= 4) quotaLimited.add(key);
+    return;
+  }
+  const n = (failCounts.get(key) || 0) + 1;
+  failCounts.set(key, n);
+  if (n >= 2) deadKeys.add(key);
+}
+function isDead(kind: string, id: string | number) { return deadKeys.has(`${kind}:${id}`) || quotaLimited.has(`${kind}:${id}`); }
+
 // Gemini models — try newest first, fall back to older ones
 const GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-1.5-flash"];
 // Groq models — try fastest first
@@ -40,6 +62,7 @@ CRITICAL REQUIREMENTS:
 7. Do NOT invent names, quotations, measurements, expert opinions, or predictions.
 8. Each section must contain DIFFERENT information — no repetition across sections.
 9. The dek should be a compelling one-sentence summary (max 30 words).
+10. Keep every proper name intact as one entity (e.g. "Mass Effect 2", not "Mass" and "Effect").
 
 Return ONLY a JSON object (no markdown, no code fence, no commentary) with this exact structure:
 {
@@ -106,24 +129,39 @@ export async function generateWithGemini(prompt: string): Promise<AIArticle | nu
   if (GEMINI_KEYS.length === 0) { providerErrors.push("gemini:no_keys"); return null; }
   for (const model of GEMINI_MODELS) {
     for (let k = 0; k < GEMINI_KEYS.length; k++) {
-      try {
-        const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_KEYS[k]}`, {
-          method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: prompt }] }],
-            generationConfig: { temperature: 0.7, maxOutputTokens: 8192, topP: 0.9, responseMimeType: "application/json" },
-          }),
-          signal: AbortSignal.timeout(45000),
-        });
-        if (!resp.ok) { providerErrors.push(`gemini:${model}/k${k + 1}:${resp.status}`); continue; }
-        const data = await resp.json();
-        const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (!text) { providerErrors.push(`gemini:${model}/k${k + 1}:empty`); continue; }
-        const result = parseAIResponse(text);
-        if (result) return result;
-        providerErrors.push(`gemini:${model}/k${k + 1}:parse_fail`);
-      } catch (e) {
-        providerErrors.push(`gemini:${model}/k${k + 1}:${((e as Error).message).slice(0, 60)}`);
+      if (isDead("gemini", k)) continue;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_KEYS[k]}`, {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              contents: [{ parts: [{ text: prompt }] }],
+              generationConfig: { temperature: 0.7, maxOutputTokens: 8192, topP: 0.9, responseMimeType: "application/json" },
+            }),
+            signal: AbortSignal.timeout(45000),
+          });
+          if (resp.status === 429) {
+            providerErrors.push(`gemini:${model}/k${k + 1}:429`);
+            noteKeyFailure("gemini", k, 429);
+            if (attempt < 2 && !quotaLimited.has(`gemini:${k}`)) { await new Promise(r => setTimeout(r, 5000 * (attempt + 1))); continue; }
+            break;
+          }
+          if (!resp.ok) {
+            providerErrors.push(`gemini:${model}/k${k + 1}:${resp.status}`);
+            noteKeyFailure("gemini", k, resp.status);
+            break;
+          }
+          const data = await resp.json();
+          const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+          if (!text) { providerErrors.push(`gemini:${model}/k${k + 1}:empty`); break; }
+          const result = parseAIResponse(text);
+          if (result) return result;
+          providerErrors.push(`gemini:${model}/k${k + 1}:parse_fail`);
+          break;
+        } catch (e) {
+          providerErrors.push(`gemini:${model}/k${k + 1}:${((e as Error).message).slice(0, 60)}`);
+          break;
+        }
       }
     }
   }
@@ -135,14 +173,16 @@ export async function generateWithOpenAI(prompt: string): Promise<AIArticle | nu
   if (OPENAI_KEYS.length === 0) { providerErrors.push("openai:no_keys"); return null; }
   const models = ["gpt-4o-mini", "gpt-4o", "gpt-3.5-turbo"];
   for (const model of models) {
-    for (const key of OPENAI_KEYS) {
+    for (let k = 0; k < OPENAI_KEYS.length; k++) {
+      if (isDead("openai", k)) continue;
       try {
         const resp = await fetch("https://api.openai.com/v1/chat/completions", {
-          method: "POST", headers: { "Content-Type": "application/json", "Authorization": `Bearer ${key}` },
+          method: "POST", headers: { "Content-Type": "application/json", "Authorization": `Bearer ${OPENAI_KEYS[k]}` },
           body: JSON.stringify({ model, messages: [{ role: "user", content: prompt }], temperature: 0.7, max_tokens: 8192, response_format: { type: "json_object" } }),
           signal: AbortSignal.timeout(45000),
         });
-        if (!resp.ok) { providerErrors.push(`openai:${model}:${resp.status}`); continue; }
+        if (resp.status === 429) { providerErrors.push(`openai:${model}:429`); continue; }
+        if (!resp.ok) { providerErrors.push(`openai:${model}:${resp.status}`); noteKeyFailure("openai", k, resp.status); continue; }
         const data = await resp.json();
         const text = data?.choices?.[0]?.message?.content;
         if (text) {
@@ -158,6 +198,7 @@ export async function generateWithOpenAI(prompt: string): Promise<AIArticle | nu
 // --- AI Provider 3: Groq ---
 export async function generateWithGroq(prompt: string): Promise<AIArticle | null> {
   if (!GROQ_KEY) { providerErrors.push("groq:no_key"); return null; }
+  if (isDead("groq", 0)) { providerErrors.push("groq:key_dead"); return null; }
   for (const model of GROQ_MODELS) {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
@@ -171,7 +212,7 @@ export async function generateWithGroq(prompt: string): Promise<AIArticle | null
           if (attempt === 0) { await new Promise(r => setTimeout(r, 3000)); continue; }
           break;
         }
-        if (!resp.ok) { providerErrors.push(`groq:${model}:${resp.status}`); break; }
+        if (!resp.ok) { providerErrors.push(`groq:${model}:${resp.status}`); noteKeyFailure("groq", 0, resp.status); break; }
         const data = await resp.json();
         const text = data?.choices?.[0]?.message?.content;
         if (text) {
@@ -188,14 +229,15 @@ export async function generateWithGroq(prompt: string): Promise<AIArticle | null
 export async function generateWithOpenRouter(prompt: string): Promise<AIArticle | null> {
   if (OPENROUTER_KEYS.length === 0) { providerErrors.push("openrouter:no_keys"); return null; }
   for (const model of OPENROUTER_FREE_MODELS) {
-    for (const key of OPENROUTER_KEYS) {
+    for (let k = 0; k < OPENROUTER_KEYS.length; k++) {
+      if (isDead("openrouter", k)) continue;
       try {
         const resp = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-          method: "POST", headers: { "Content-Type": "application/json", "Authorization": `Bearer ${key}` },
+          method: "POST", headers: { "Content-Type": "application/json", "Authorization": `Bearer ${OPENROUTER_KEYS[k]}` },
           body: JSON.stringify({ model, messages: [{ role: "user", content: prompt }], temperature: 0.7, max_tokens: 8192 }),
           signal: AbortSignal.timeout(60000),
         });
-        if (!resp.ok) { providerErrors.push(`openrouter:${model}:${resp.status}`); continue; }
+        if (!resp.ok) { providerErrors.push(`openrouter:${model}:${resp.status}`); noteKeyFailure("openrouter", k, resp.status); continue; }
         const data = await resp.json();
         const text = data?.choices?.[0]?.message?.content;
         if (text) {
@@ -211,6 +253,7 @@ export async function generateWithOpenRouter(prompt: string): Promise<AIArticle 
 // --- AI Provider 5: HuggingFace ---
 export async function generateWithHuggingFace(prompt: string): Promise<AIArticle | null> {
   if (!HUGGINGFACE_KEY) { providerErrors.push("hf:no_key"); return null; }
+  if (isDead("hf", 0)) { providerErrors.push("hf:key_dead"); return null; }
   const models = ["meta-llama/Llama-3.3-70B-Instruct", "mistralai/Mistral-7B-Instruct-v0.3"];
   for (const model of models) {
     try {
@@ -219,7 +262,7 @@ export async function generateWithHuggingFace(prompt: string): Promise<AIArticle
         body: JSON.stringify({ model, messages: [{ role: "user", content: prompt }], temperature: 0.7, max_tokens: 8192 }),
         signal: AbortSignal.timeout(60000),
       });
-      if (!resp.ok) { providerErrors.push(`hf:${model}:${resp.status}`); continue; }
+      if (!resp.ok) { providerErrors.push(`hf:${model}:${resp.status}`); noteKeyFailure("hf", 0, resp.status); continue; }
       const data = await resp.json();
       const text = data?.choices?.[0]?.message?.content;
       if (text) {
@@ -284,7 +327,7 @@ export function buildFallbackArticle(sourceText: string, sourceTitle: string, so
 export async function checkAiKeys(): Promise<{ valid: string[]; invalid: string[] }> {
   const checks: { name: string; p: Promise<boolean> }[] = [];
 
-  if (GROQ_KEY) {
+  if (GROQ_KEY && !isDead("groq", 0)) {
     checks.push({ name: "groq", p: (async () => {
       try {
         const r = await fetch("https://api.groq.com/openai/v1/chat/completions", {
@@ -299,44 +342,59 @@ export async function checkAiKeys(): Promise<{ valid: string[]; invalid: string[
 
   if (GEMINI_KEYS.length > 0) {
     checks.push({ name: "gemini", p: (async () => {
-      try {
-        const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${GEMINI_KEYS[0]}`, {
-          method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ contents: [{ parts: [{ text: "hi" }] }], generationConfig: { maxOutputTokens: 1 } }),
-          signal: AbortSignal.timeout(8000),
-        });
-        return r.ok;
-      } catch { return false; }
+      for (let k = 0; k < GEMINI_KEYS.length; k++) {
+        if (isDead("gemini", k)) continue;
+        try {
+          const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${GEMINI_KEYS[k]}`, {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ contents: [{ parts: [{ text: "hi" }] }], generationConfig: { maxOutputTokens: 1 } }),
+            signal: AbortSignal.timeout(8000),
+          });
+          if (r.ok) return true;
+          noteKeyFailure("gemini", k, r.status);
+        } catch { /* try next key */ }
+      }
+      return false;
     })() });
   }
 
   if (OPENROUTER_KEYS.length > 0) {
     checks.push({ name: "openrouter", p: (async () => {
-      try {
-        const r = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-          method: "POST", headers: { "Content-Type": "application/json", "Authorization": `Bearer ${OPENROUTER_KEYS[0]}` },
-          body: JSON.stringify({ model: "meta-llama/llama-3.1-8b-instruct:free", messages: [{ role: "user", content: "hi" }], max_tokens: 1 }),
-          signal: AbortSignal.timeout(8000),
-        });
-        return r.ok;
-      } catch { return false; }
+      for (let k = 0; k < OPENROUTER_KEYS.length; k++) {
+        if (isDead("openrouter", k)) continue;
+        try {
+          const r = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+            method: "POST", headers: { "Content-Type": "application/json", "Authorization": `Bearer ${OPENROUTER_KEYS[k]}` },
+            body: JSON.stringify({ model: "meta-llama/llama-3.1-8b-instruct:free", messages: [{ role: "user", content: "hi" }], max_tokens: 1 }),
+            signal: AbortSignal.timeout(8000),
+          });
+          if (r.ok) return true;
+          noteKeyFailure("openrouter", k, r.status);
+        } catch { /* try next key */ }
+      }
+      return false;
     })() });
   }
 
   if (OPENAI_KEYS.length > 0) {
     checks.push({ name: "openai", p: (async () => {
-      try {
-        const r = await fetch("https://api.openai.com/v1/chat/completions", {
-          method: "POST", headers: { "Content-Type": "application/json", "Authorization": `Bearer ${OPENAI_KEYS[0]}` },
-          body: JSON.stringify({ model: "gpt-4o-mini", messages: [{ role: "user", content: "hi" }], max_tokens: 1 }),
-          signal: AbortSignal.timeout(8000),
-        });
-        return r.ok;
-      } catch { return false; }
+      for (let k = 0; k < OPENAI_KEYS.length; k++) {
+        if (isDead("openai", k)) continue;
+        try {
+          const r = await fetch("https://api.openai.com/v1/chat/completions", {
+            method: "POST", headers: { "Content-Type": "application/json", "Authorization": `Bearer ${OPENAI_KEYS[k]}` },
+            body: JSON.stringify({ model: "gpt-4o-mini", messages: [{ role: "user", content: "hi" }], max_tokens: 1 }),
+            signal: AbortSignal.timeout(8000),
+          });
+          if (r.ok) return true;
+          noteKeyFailure("openai", k, r.status);
+        } catch { /* try next key */ }
+      }
+      return false;
     })() });
   }
 
-  if (HUGGINGFACE_KEY) {
+  if (HUGGINGFACE_KEY && !isDead("hf", 0)) {
     checks.push({ name: "huggingface", p: (async () => {
       try {
         const r = await fetch("https://router.huggingface.co/v1/chat/completions", {
@@ -363,7 +421,7 @@ export function getProviderErrors() { return providerErrors.join(" | "); }
 export async function generateArticle(
   sourceText: string, sourceTitle: string, sourceName: string, category: string,
   keywords: string[], entities: string[], numbers: string[],
-): Promise<{ article: AIArticle | null; errors: string; usedFallback: boolean }> {
+): Promise<{ article: AIArticle | null; errors: string; usedFallback: boolean; provider?: string }> {
   // The cascade ALWAYS runs — a failed key probe never triggers fallback by itself.
   // Fallback is only used after every real provider attempt fails.
   resetProviderErrors();
@@ -378,14 +436,10 @@ export async function generateArticle(
   ];
 
   for (const p of providers) {
-    console.log(`[ingest] Trying provider: ${p.name}`);
     const result = await p.fn();
     if (result && wordCount(result.main_story) >= 80) {
       console.log(`[ingest] ${p.name} succeeded with ${wordCount(result.main_story)} words`);
-      return { article: result, errors: "", usedFallback: false };
-    }
-    if (result && wordCount(result.main_story) < 80) {
-      console.log(`[ingest] ${p.name} returned ${wordCount(result.main_story)} words — too short, trying next provider`);
+      return { article: result, errors: "", usedFallback: false, provider: p.name };
     }
   }
 
