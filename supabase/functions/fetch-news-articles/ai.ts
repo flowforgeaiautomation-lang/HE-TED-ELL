@@ -280,85 +280,80 @@ export function buildFallbackArticle(sourceText: string, sourceTitle: string, so
   };
 }
 
-// --- Quick AI key health check: test one key per provider with 5s timeout ---
-let aiKeysChecked = false;
-let anyAiKeyValid = false;
-
-export async function checkAiKeys(): Promise<boolean> {
-  if (aiKeysChecked) return anyAiKeyValid;
-  aiKeysChecked = true;
-
-  const checks: Promise<boolean>[] = [];
+// --- Quick AI key health check: test one key per provider with 8s timeout (diagnostic only — never blocks the cascade) ---
+export async function checkAiKeys(): Promise<{ valid: string[]; invalid: string[] }> {
+  const checks: { name: string; p: Promise<boolean> }[] = [];
 
   if (GROQ_KEY) {
-    checks.push((async () => {
+    checks.push({ name: "groq", p: (async () => {
       try {
         const r = await fetch("https://api.groq.com/openai/v1/chat/completions", {
           method: "POST", headers: { "Content-Type": "application/json", "Authorization": `Bearer ${GROQ_KEY}` },
           body: JSON.stringify({ model: "llama-3.1-8b-instant", messages: [{ role: "user", content: "hi" }], max_tokens: 1 }),
-          signal: AbortSignal.timeout(5000),
+          signal: AbortSignal.timeout(8000),
         });
         return r.ok;
       } catch { return false; }
-    })());
+    })() });
   }
 
   if (GEMINI_KEYS.length > 0) {
-    checks.push((async () => {
+    checks.push({ name: "gemini", p: (async () => {
       try {
         const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${GEMINI_KEYS[0]}`, {
           method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ contents: [{ parts: [{ text: "hi" }] }], generationConfig: { maxOutputTokens: 1 } }),
-          signal: AbortSignal.timeout(5000),
+          signal: AbortSignal.timeout(8000),
         });
         return r.ok;
       } catch { return false; }
-    })());
+    })() });
   }
 
   if (OPENROUTER_KEYS.length > 0) {
-    checks.push((async () => {
+    checks.push({ name: "openrouter", p: (async () => {
       try {
         const r = await fetch("https://openrouter.ai/api/v1/chat/completions", {
           method: "POST", headers: { "Content-Type": "application/json", "Authorization": `Bearer ${OPENROUTER_KEYS[0]}` },
           body: JSON.stringify({ model: "meta-llama/llama-3.1-8b-instruct:free", messages: [{ role: "user", content: "hi" }], max_tokens: 1 }),
-          signal: AbortSignal.timeout(5000),
+          signal: AbortSignal.timeout(8000),
         });
         return r.ok;
       } catch { return false; }
-    })());
+    })() });
   }
 
   if (OPENAI_KEYS.length > 0) {
-    checks.push((async () => {
+    checks.push({ name: "openai", p: (async () => {
       try {
         const r = await fetch("https://api.openai.com/v1/chat/completions", {
           method: "POST", headers: { "Content-Type": "application/json", "Authorization": `Bearer ${OPENAI_KEYS[0]}` },
           body: JSON.stringify({ model: "gpt-4o-mini", messages: [{ role: "user", content: "hi" }], max_tokens: 1 }),
-          signal: AbortSignal.timeout(5000),
+          signal: AbortSignal.timeout(8000),
         });
         return r.ok;
       } catch { return false; }
-    })());
+    })() });
   }
 
   if (HUGGINGFACE_KEY) {
-    checks.push((async () => {
+    checks.push({ name: "huggingface", p: (async () => {
       try {
         const r = await fetch("https://router.huggingface.co/v1/chat/completions", {
           method: "POST", headers: { "Content-Type": "application/json", "Authorization": `Bearer ${HUGGINGFACE_KEY}` },
           body: JSON.stringify({ model: "mistralai/Mistral-7B-Instruct-v0.3", messages: [{ role: "user", content: "hi" }], max_tokens: 1 }),
-          signal: AbortSignal.timeout(5000),
+          signal: AbortSignal.timeout(8000),
         });
         return r.ok;
       } catch { return false; }
-    })());
+    })() });
   }
 
-  const results = await Promise.all(checks);
-  anyAiKeyValid = results.some(r => r);
-  console.log(`[ingest] AI key health check: ${anyAiKeyValid ? "VALID keys found" : "ALL keys expired/invalid — using fallback mode"}`);
-  return anyAiKeyValid;
+  const results = await Promise.all(checks.map(c => c.p));
+  const valid: string[] = [], invalid: string[] = [];
+  checks.forEach((c, i) => (results[i] ? valid : invalid).push(c.name));
+  console.log(`[ingest] AI key health: valid=[${valid.join(",")}] invalid=[${invalid.join(",")}]`);
+  return { valid, invalid };
 }
 
 // --- Multi-provider AI generation with retry ---
@@ -369,16 +364,8 @@ export async function generateArticle(
   sourceText: string, sourceTitle: string, sourceName: string, category: string,
   keywords: string[], entities: string[], numbers: string[],
 ): Promise<{ article: AIArticle | null; errors: string; usedFallback: boolean }> {
-  const aiAvailable = await checkAiKeys();
-  if (!aiAvailable) {
-    const fallback = buildFallbackArticle(sourceText, sourceTitle, sourceName, category, keywords, entities, numbers);
-    if (wordCount(fallback.main_story) >= 10) {
-      console.log(`[ingest] Direct fallback (AI keys expired) for: "${sourceTitle.slice(0, 60)}" [${wordCount(fallback.main_story)} words]`);
-      return { article: fallback, errors: "all_ai_keys_expired", usedFallback: true };
-    }
-    return { article: null, errors: "all_ai_keys_expired_and_fallback_too_short", usedFallback: false };
-  }
-
+  // The cascade ALWAYS runs — a failed key probe never triggers fallback by itself.
+  // Fallback is only used after every real provider attempt fails.
   resetProviderErrors();
   const prompt = buildPrompt(sourceText, sourceTitle, sourceName, category, keywords, entities, numbers);
 
