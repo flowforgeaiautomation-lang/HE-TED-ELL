@@ -330,7 +330,7 @@ export async function fetchWeather(): Promise<NewsItem[]> {
       const resp = await fetch(`https://api.openweathermap.org/data/2.5/weather?lat=${c.lat}&lon=${c.lon}&appid=${OPENWEATHER_KEY}&units=metric`, { signal: AbortSignal.timeout(8000) });
       if (!resp.ok) continue;
       const d = await resp.json();
-      const temp = Math.round(d?.main?.temp || );
+      const temp = Math.round(d?.main?.temp || 0);
       const desc = d?.weather?.[0]?.description || "clear";
       const humid = d?.main?.humidity || 0;
       const wind = Math.round((d?.wind?.speed || 0) * 3.6);
@@ -381,7 +381,7 @@ async function searchImage(query: string, exclude: Set<string>): Promise<string 
 }
 
 // --- Process a single news item ---
-export interface ProcessResult { inserted: boolean; error?: string; category: string; diagnostic?: DiagnosticLog; }
+export interface ProcessResult { inserted: boolean; error?: string; category: string; usedFallback?: boolean; diagnostic?: DiagnosticLog; }
 
 export async function processItem(
   item: NewsItem,
@@ -499,9 +499,9 @@ export async function processItem(
       return { inserted: false, error: `insert_error: ${error.message.slice(0, 100)}`, category: item.category, diagnostic: diag };
     }
 
-    diag.stage = "published"; diag.status = "ok"; diag.detail = `words:${wc}`;
-    console.log(`[ingest] Published (AI): "${headline.slice(0, 70)}" [${wc} words, ${item.category}]`);
-    return { inserted: true, category: item.category, diagnostic: diag };
+    diag.stage = "published"; diag.status = "ok"; diag.detail = `${genResult.usedFallback ? "fallback" : "ai"},words:${wc}`;
+    console.log(`[ingest] Published (${genResult.usedFallback ? "FALLBACK" : "AI"}): "${headline.slice(0, 70)}" [${wc} words, ${item.category}]`);
+    return { inserted: true, category: item.category, usedFallback: genResult.usedFallback, diagnostic: diag };
   } catch (e) {
     diag.status = "fail"; diag.stage = "exception"; diag.detail = ((e as Error).message).slice(0, 100);
     return { inserted: false, error: `exception: ${((e as Error).message).slice(0, 100)}`, category: item.category, diagnostic: diag };
