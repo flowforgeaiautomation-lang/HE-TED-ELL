@@ -9,6 +9,8 @@ import {
   fetchAlphaVantage, fetchWeather,
   processItem, rewriteExistingArticles,
 } from "./sources.ts";
+import { checkAiKeys } from "./ai.ts";
+import { GEMINI_KEYS, OPENAI_KEYS, OPENROUTER_KEYS, GROQ_KEY, HUGGINGFACE_KEY } from "./core.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -31,6 +33,12 @@ Deno.serve(async (req: Request) => {
 
     // Load fresh API keys from database (env secrets are stale)
     await loadKeysFromDB(supabase);
+
+    // Self-test mode: probe every AI credential live, no publishing
+    if (url.searchParams.get("selftest") === "1") {
+      const health = await checkAiKeys();
+      return new Response(JSON.stringify({ ok: true, mode: "selftest", ...health, key_counts: { gemini: GEMINI_KEYS.length, openai: OPENAI_KEYS.length, openrouter: OPENROUTER_KEYS.length, groq: GROQ_KEY ? 1 : 0, huggingface: HUGGINGFACE_KEY ? 1 : 0 } }), { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    }
 
     // AI rewrite mode
     if (url.searchParams.get("rewrite") === "1") {
@@ -119,7 +127,7 @@ Deno.serve(async (req: Request) => {
     const batchImages = new Set<string>();
     const errorDetails: any[] = [];
     const diagnostics: DiagnosticLog[] = [];
-    let inserted = 0, errors = 0, aiGenerated = 0;
+    let inserted = 0, errors = 0, aiGenerated = 0, fallbackGenerated = 0;
     const BATCH_SIZE = 2;
 
     for (let i = 0; i < selected.length; i += BATCH_SIZE) {
@@ -129,7 +137,10 @@ Deno.serve(async (req: Request) => {
       );
       for (const r of results) {
         if (r.diagnostic) diagnostics.push(r.diagnostic);
-        if (r.inserted) { inserted++; aiGenerated++; }
+        if (r.inserted) {
+          inserted++;
+          if (r.usedFallback) fallbackGenerated++; else aiGenerated++;
+        }
         else { errors++; errorDetails.push({ category: r.category, error: r.error }); }
       }
     }
@@ -141,16 +152,17 @@ Deno.serve(async (req: Request) => {
     await supabase.from("ingestion_logs").update({
       status, fetched_count: allItems.length, fresh_count: fresh.length,
       inserted_count: inserted, skipped_count: errors, ai_generated_count: aiGenerated,
+      fallback_generated_count: fallbackGenerated,
       categories_covered: categoriesCovered, error_details: errorDetails,
       finished_at: new Date().toISOString(), elapsed_ms: elapsed,
     }).eq("run_id", runId);
 
     const failedStages = diagnostics.filter(d => d.status === "fail").map(d => `${d.stage}:${d.detail}`);
-    console.log(`[ingest] Done: ${inserted} inserted, ${errors} errors in ${elapsed}ms`);
+    console.log(`[ingest] Done: ${inserted} inserted (${aiGenerated} AI, ${fallbackGenerated} fallback), ${errors} errors in ${elapsed}ms`);
     if (failedStages.length > 0) console.log(`[ingest] Failed stages: ${failedStages.slice(0, 10).join(", ")}`);
 
     return new Response(JSON.stringify({
-      ok: true, fetched: allItems.length, fresh: fresh.length, inserted, errors, aiGenerated,
+      ok: true, fetched: allItems.length, fresh: fresh.length, inserted, errors, aiGenerated, fallbackGenerated,
       maxItems, elapsed_ms: elapsed, timestamp: new Date().toISOString(), run_id: runId,
       categories: categoriesCovered,
       diagnostics: diagnostics.map(d => ({ stage: d.stage, status: d.status, category: d.category, detail: d.detail.slice(0, 200) })),
